@@ -1,0 +1,260 @@
+rules_version = '2';
+
+// =============================================================================
+// OneBillionLearners — Firestore Security Rules
+// =============================================================================
+//
+// SCOPE AND METHOD
+// Derived directly from what exists in the repository:
+//   - packages/infrastructure/src/repositories/Firestore*Repository.ts for the
+//     11 real collection names and the fields each entity actually persists
+//     (see each entity in packages/domain/src/entities/*.ts).
+//   - packages/application/src/use-cases/**/*.ts for who is currently allowed
+//     to perform each operation at the application layer (requireRole /
+//     requireOwnerOrRole calls).
+// No collection or field below is invented; where the application layer's
+// authorization can't be safely reproduced here, that is called out
+// explicitly rather than approximated.
+//
+// THE CENTRAL CONSTRAINT — read this before changing anything below
+// A Firestore Security Rule can only trust two things: `request.auth.uid`
+// (who Firebase Authentication says the caller is) and `request.auth.token`
+// custom claims (role/permission data a *trusted server* — the Firebase
+// Admin SDK, typically from a Cloud Function — attached to that identity).
+//
+// This repository has neither. `role` lives on the `users/{uid}` Firestore
+// document, written by the ordinary client SDK (see
+// packages/infrastructure/src/repositories/FirestoreUserRepository.ts and
+// SignUpUseCase). There is no Firebase Functions app (apps/functions is
+// empty) and no use of the Firebase Admin SDK anywhere in this repo. That
+// means a rule like:
+//     allow write: if get(/databases/$(db)/documents/users/$(request.auth.uid)).data.role == 'Admin';
+// would be checking a field the same attacker can also write to — it is not
+// a security boundary, it is theatre. Per the explicit instruction this
+// ruleset was written under: do not pretend a Firestore document field is a
+// trusted role signal when no trusted mechanism assigns it.
+//
+// CONSEQUENCE — what this means for this ruleset
+// 1. Everything that only requires "is this the authenticated owner of this
+//    data" (a user's own profile, own bookmarks, own progress) IS safely
+//    enforceable with request.auth.uid alone, and is fully implemented below.
+// 2. Everything that requires distinguishing Teacher/Admin from Student for
+//    a WRITE (creating organizations/schools/curricula/packs/lessons,
+//    approving/rejecting lesson reviews, generating AI content, admin
+//    analytics) is NOT safely enforceable today and is denied to all
+//    clients (fail closed) rather than gated on the untrustworthy `role`
+//    field. Each such block below documents the exact role the application
+//    layer currently requires, so re-enabling it later is a lookup, not a
+//    redesign.
+// 3. To restore those Teacher/Admin write paths safely, this repo needs a
+//    trusted role mechanism that does not exist yet: a Cloud Function (using
+//    the Firebase Admin SDK) that sets a custom claim (e.g. `role`) on a
+//    user's ID token during a real, trusted promotion/invite flow — the
+//    same flow flagged as a REQUIRES PRODUCT DECISION item for the Admin
+//    signup fix. Once that exists, replace the `false /* requires trusted
+//    role claim */` markers below with `request.auth.token.role == 'Admin'`
+//    (or the appropriate role/role set).
+//
+// A parallel, pre-existing gap this ruleset cannot fix by itself: several
+// pages (e.g. apps/web/app/teacher/reviews/page.tsx) call
+// `container.resolve('IReviewRepository').findAll()` directly from the UI,
+// bypassing the application layer's use-case authorization entirely. These
+// rules are what will actually stop an unauthorized read/write once
+// deployed — the use-case-level checks alone (Application-layer, see
+// packages/application/src/authorization/AuthContext.ts) were never a
+// substitute for this.
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // ---------------------------------------------------------------------
+    // users/{userId}  — User entity (packages/domain/src/entities/User.ts)
+    // Fields: email, displayName, role, photoURL?, emailVerified
+    // ---------------------------------------------------------------------
+    // SignUpUseCase (see Release Hardening Blocker 1) now only ever persists
+    // role: 'Student' for public signup. This rule independently enforces
+    // that same invariant at the actual write boundary, so it holds even if
+    // a client bypasses the application layer and writes to Firestore
+    // directly with the raw SDK — closing exactly the gap the original
+    // audit's security assessment described ("a client with devtools can
+    // call container.resolve(...) directly with a forged AuthContext").
+    //
+    // Because there is no trusted promotion mechanism (see file header),
+    // role can never be changed by any client once created — an account
+    // that needs to become Teacher/Admin cannot be produced by this app
+    // today. That is the honest state of the system, not a rule bug.
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+
+      allow create: if isOwner(userId)
+        && request.resource.data.role == 'Student'
+        && request.resource.data.email is string
+        && request.resource.data.displayName is string;
+
+      allow update: if isOwner(userId)
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.email == resource.data.email;
+
+      allow delete: if false; // no delete use case exists anywhere in the app
+    }
+
+    // ---------------------------------------------------------------------
+    // bookmarks/{bookmarkId} — Bookmark entity
+    // Fields: userId, lessonId
+    // BookmarkLessonUseCase / UnbookmarkLessonUseCase / GetBookmarksUseCase
+    // all call requireOwnerOrRole(caller, userId) with no override roles —
+    // i.e. today this is owner-only at the application layer too, so the
+    // rule below reproduces the app's actual policy exactly, not a stricter
+    // approximation of it.
+    // ---------------------------------------------------------------------
+    match /bookmarks/{bookmarkId} {
+      allow read: if isOwner(resource.data.userId);
+      allow create: if isOwner(request.resource.data.userId);
+      allow delete: if isOwner(resource.data.userId);
+      allow update: if false; // no update use case exists for bookmarks
+    }
+
+    // ---------------------------------------------------------------------
+    // progress/{progressId} — Progress entity
+    // Fields: userId, lessonId, completed, score, completedAt
+    // SubmitQuizUseCase / GetStudentProgressUseCase / GetStudentDashboardUseCase
+    // all call requireOwnerOrRole(caller, userId) with no override roles —
+    // owner-only, same as bookmarks.
+    // Residual risk (not fixable by rules alone): a client can still submit
+    // a self-reported score directly to Firestore that does not match any
+    // server-graded computation, because grading happens client-side in
+    // SubmitQuizUseCase with no server verification. Rules can restrict WHO
+    // writes a progress record, not whether its score is honest.
+    // ---------------------------------------------------------------------
+    match /progress/{progressId} {
+      allow read: if isOwner(resource.data.userId);
+      allow create: if isOwner(request.resource.data.userId);
+      allow update: if isOwner(resource.data.userId)
+        && request.resource.data.userId == resource.data.userId;
+      allow delete: if false; // no delete use case exists
+    }
+
+    // ---------------------------------------------------------------------
+    // lessons/{lessonId} — Lesson entity
+    // Fields: title, description, content, packId, order, status, createdBy
+    // GetLessonForStudentUseCase serves any authenticated caller a published
+    // lesson (checks status === 'published', throws otherwise — see the use
+    // case). apps/web/app/teacher/lessons/[id]/edit/page.tsx reads a lesson
+    // directly via ILessonRepository.findById() to populate the edit form
+    // for its own creator regardless of status — that ownership check
+    // (createdBy == the trusted request.auth.uid) is safe to enforce here
+    // even without a trusted role claim, since it only checks "is this the
+    // same identity that already created it", not a role. CreateLessonUseCase
+    // / UpdateLessonUseCase / GenerateAIForLessonUseCase / SubmitLessonForReviewUseCase
+    // all require ['Teacher','Admin'] for writes — a role distinction with
+    // no trusted signal (see file header), so all client writes are denied.
+    // ---------------------------------------------------------------------
+    match /lessons/{lessonId} {
+      allow read: if isSignedIn()
+        && (resource.data.status == 'published' || resource.data.createdBy == request.auth.uid);
+      allow write: if false; // requires a trusted Teacher/Admin claim (see file header)
+    }
+
+    // ---------------------------------------------------------------------
+    // versions/{versionId} — Version entity (lesson content snapshots)
+    // Fields: lessonId, versionNumber, content, createdBy, comment
+    // CreateVersionUseCase requires ['Teacher','Admin']. Version history is
+    // an authoring-only concern (it is never read by any learning/* use
+    // case), so it is denied to clients entirely rather than opened for
+    // read, matching the app's own use of it.
+    // ---------------------------------------------------------------------
+    match /versions/{versionId} {
+      allow read, write: if false; // requires a trusted Teacher/Admin claim (see file header)
+    }
+
+    // ---------------------------------------------------------------------
+    // reviews/{reviewId} — Review entity (lesson review workflow)
+    // Fields: lessonId, reviewerId, status, feedback
+    // SubmitLessonForReviewUseCase / ApproveLessonReviewUseCase /
+    // RejectLessonReviewUseCase all require ['Teacher','Admin']. This is an
+    // internal authoring workflow collection with no student-facing use
+    // case reading it, so it is denied entirely to clients.
+    // NOTE: apps/web/app/teacher/reviews/page.tsx currently calls
+    // IReviewRepository.findAll() directly (bypassing use-case
+    // authorization) — see file header. This rule is what will actually
+    // stop that from working for a non-Teacher until the trusted-role
+    // mechanism exists; the page itself needs a proper, authorized use case
+    // as a separate follow-up.
+    // ---------------------------------------------------------------------
+    match /reviews/{reviewId} {
+      allow read, write: if false; // requires a trusted Teacher/Admin claim (see file header)
+    }
+
+    // ---------------------------------------------------------------------
+    // quizzes/{quizId} — Quiz entity
+    // Fields: title, lessonId, questions (each with question/options/correctAnswer)
+    // GetQuizForLessonUseCase is called by students to take a quiz, so reads
+    // must be allowed to any authenticated user. No use case in this repo
+    // creates a Quiz (there is no CreateQuizUseCase anywhere in
+    // packages/application/src/use-cases/) so writes are denied — nothing
+    // in the app currently needs them.
+    // RESIDUAL RISK (not fixable by rules alone, documented for the report):
+    // `questions[].correctAnswer` is answer-key data served to any signed-in
+    // student along with the rest of the quiz document, because grading
+    // happens client-side (SubmitQuizUseCase). A student could read the
+    // answer key directly from Firestore. Fixing this requires moving
+    // grading server-side or splitting answers into a separately-secured
+    // document — an application-layer redesign, not something these rules
+    // can solve.
+    // ---------------------------------------------------------------------
+    match /quizzes/{quizId} {
+      allow read: if isSignedIn();
+      allow write: if false; // no use case in this repo creates or edits quizzes
+    }
+
+    // ---------------------------------------------------------------------
+    // packs/{packId}, curricula/{curriculumId}, schools/{schoolId},
+    // organizations/{organizationId} — course-structure reference data
+    // CreatePackUseCase/UpdatePackUseCase/AddLessonToPackUseCase require
+    // ['Teacher','Admin']; CreateCurriculumUseCase/CreateSchoolUseCase/
+    // CreateOrganizationUseCase require ['Admin']. All writes are denied
+    // for the same reason as lessons above (no trusted role claim).
+    //
+    // Reads are ALSO denied here — checked directly against the repo: no
+    // use case anywhere in packages/application/src/use-cases/ (learning/,
+    // authoring/, or admin/) ever calls findById/findAll/findByX on any of
+    // these four repositories; only the three admin Create*UseCases and the
+    // two authoring Pack use cases write to them. There is no evidenced
+    // student- or teacher-facing "browse packs/curricula/schools" read path
+    // in this app today, so allowing broad authenticated read would be
+    // inventing a permission this repository doesn't actually use — not
+    // deriving one from it. If/when a browsing feature and a trusted role
+    // claim both exist, this is the place to add a published-only (or
+    // creator-only) read rule mirroring the one on lessons/{lessonId}.
+    // ---------------------------------------------------------------------
+    match /packs/{packId} {
+      allow read, write: if false; // no evidenced client read path; requires a trusted Teacher/Admin claim for write
+    }
+
+    match /curricula/{curriculumId} {
+      allow read, write: if false; // no evidenced client read path; requires a trusted Admin claim for write
+    }
+
+    match /schools/{schoolId} {
+      allow read, write: if false; // no evidenced client read path; requires a trusted Admin claim for write
+    }
+
+    match /organizations/{organizationId} {
+      allow read, write: if false; // no evidenced client read path; requires a trusted Admin claim for write
+    }
+
+    // Deny anything not explicitly matched above.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
